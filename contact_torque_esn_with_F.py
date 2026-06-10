@@ -13,15 +13,15 @@ from ESN import ESN
 
 
 SEED = 4
-CSV_PATH = Path("l20a_dynamics_torque.csv")
+CSV_PATH = Path("l20a_dynamics_torque_interp_60hz.csv")
 RESULTS_DIR = Path("results")
-FIGURES_DIR = RESULTS_DIR / "esn_torque_with_F_figures"
-METRICS_CSV = RESULTS_DIR / "esn_torque_with_F_metrics.csv"
+FIGURES_DIR = RESULTS_DIR / "esn_torque_with_F_figures_60hz"
+METRICS_CSV = RESULTS_DIR / "esn_torque_with_F_metrics_60hz.csv"
 
 TRAIN_RATIO = 0.55
 VAL_RATIO = 0.15
 
-FS_HZ = 30.0
+FS_HZ = 60.0
 FORCE_CUTOFF_HZ = 5.0
 FILTER_ORDER = 4
 HORIZONS = (1, 3, 5, 10, 15)
