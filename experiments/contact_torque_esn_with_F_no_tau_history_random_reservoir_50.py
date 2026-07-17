@@ -1,5 +1,17 @@
-"""使用 Echo State Network 仅根据运动状态预测未来 required motor torque。"""
+"""固定 50 个 reservoir 神经元，搜索不同随机 reservoir 的 ESN torque 预测实验。
 
+这个版本不把历史 required torque 作为输入特征，输入只包含:
+- qpos joint1~3
+- filtered qvel joint1~3
+- filtered F
+
+与 contact_torque_esn_with_F_no_tau_history.py 的区别:
+- 不再搜索 reservoir 大小 [50, 100, 200, 300]
+- 固定 Nr=50
+- 随机生成多个不同 reservoir，用验证集 MSE 选最优 seed
+"""
+
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -9,24 +21,32 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 from ESN import ESN
 
 
 SEED = 4
-CSV_PATH = Path("l20a_dynamics_torque.csv")
-RESULTS_DIR = Path("results")
-FIGURES_DIR = RESULTS_DIR / "esn_torque_no_F_figures"
-METRICS_CSV = RESULTS_DIR / "esn_torque_no_F_metrics.csv"
+CSV_PATH = _PROJECT_ROOT / "data" / "l20a_dynamics_torque_interp_60hz.csv"
+RESULTS_DIR = _PROJECT_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "esn_torque_with_F_no_tau_history_random_reservoir50_figures_60hz"
+METRICS_CSV = RESULTS_DIR / "esn_torque_with_F_no_tau_history_random_reservoir50_metrics_60hz.csv"
+CANDIDATES_CSV = (
+    RESULTS_DIR / "esn_torque_with_F_no_tau_history_random_reservoir50_candidates_60hz.csv"
+)
 
 TRAIN_RATIO = 0.55
 VAL_RATIO = 0.15
 
-FS_HZ = 30.0
+FS_HZ = 60.0
 FORCE_CUTOFF_HZ = 5.0
 FILTER_ORDER = 4
 HORIZONS = (1, 3, 5, 10, 15)
 WASHOUT = 50
 
+FORCE_COL = "fsr_force_g"
 TARGET_COLS = [
     "tau_required_with_fsr_index_joint1",
     "tau_required_with_fsr_index_joint2",
@@ -34,13 +54,16 @@ TARGET_COLS = [
 ]
 JOINT_IDS = (1, 2, 3)
 
-ESN_NR_LIST = (50, 100, 200, 300)
+FIXED_NR = 50
+N_RESERVOIR_CANDIDATES = 100
+RESERVOIR_SEEDS = tuple(range(SEED, SEED + N_RESERVOIR_CANDIDATES))
+
 ESN_PARAMS = {
     "leakRate": 0.3,
     "spectralRadius": 1.5,
     "regularization": 1e-6,
     "biasScaling": 0.1,
-    "inputDimension": 15,
+    "inputDimension": 7,
 }
 
 
@@ -96,8 +119,9 @@ def split_frames(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
 
 
 def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
-    """滤波 qdot(弧度/秒)，target torque(N·m) 保持原始值。"""
+    """滤波 F(克力) 和 qdot(弧度/秒)，target torque(N·m) 保持原始值。"""
     out = frame.copy()
+    out["F_filtered_g"] = lowpass(out[FORCE_COL].to_numpy())
     for joint in JOINT_IDS:
         col = f"qvel_index_joint{joint}"
         out[f"{col}_filtered"] = lowpass(out[col].to_numpy())
@@ -105,27 +129,22 @@ def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def feature_columns() -> List[str]:
-    """返回 q(弧度)、qdot(弧度/秒) 的 6 个基础输入列，不包含接触力 F。"""
+    """返回 q(弧度)、qdot(弧度/秒)、F(克力) 的 7 个输入列。"""
     q_cols = [f"qpos_index_joint{joint}" for joint in JOINT_IDS]
     qdot_cols = [f"qvel_index_joint{joint}_filtered" for joint in JOINT_IDS]
-    return q_cols + qdot_cols
+    return q_cols + qdot_cols + ["F_filtered_g"]
 
 
 def build_samples(frame: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """构造 15 维输入 u(t) 和未来 required torque 标签，torque 单位为 N·m。"""
+    """构造 7 维输入 u(t) 和未来 required torque 标签，torque 单位为 N·m。"""
     base = frame[feature_columns()].to_numpy()
     tau = frame[TARGET_COLS].to_numpy()
     X_rows = []
     Y_rows = []
     frame_ids = []
 
-    for t in range(2, len(frame) - max(HORIZONS)):
-        torque_history = np.array([
-            tau[t, 0], tau[t - 1, 0], tau[t - 2, 0],
-            tau[t, 1], tau[t - 1, 1], tau[t - 2, 1],
-            tau[t, 2], tau[t - 1, 2], tau[t - 2, 2],
-        ])
-        X_rows.append(np.concatenate([base[t], torque_history]))
+    for t in range(0, len(frame) - max(HORIZONS)):
+        X_rows.append(base[t])
         # Y ordering: for each horizon k, store [tau_joint1, tau_joint2, tau_joint3].
         Y_rows.append(np.concatenate([tau[t + k, :] for k in HORIZONS]))
         frame_ids.append(frame["frame_idx"].iloc[t])
@@ -158,34 +177,53 @@ def prepare_data(df: pd.DataFrame) -> Dict[str, SplitData]:
     return splits
 
 
-def train_one_esn(Nr: int, train: SplitData) -> ESN:
-    """固定随机种子，训练一个指定 reservoir 大小的 ESN。"""
-    np.random.seed(SEED)
-    esn = ESN(Nr, **ESN_PARAMS)
+def train_one_esn(seed: int, train: SplitData) -> ESN:
+    """使用指定随机 seed 生成一个固定 50 神经元 reservoir 并训练 readout。"""
+    np.random.seed(seed)
+    esn = ESN(FIXED_NR, **ESN_PARAMS)
     esn.train(train.X, train.Y, WASHOUT)
     return esn
 
 
-def select_esn(train: SplitData, val: SplitData) -> Tuple[ESN, int]:
-    """用验证集 MSE 选择 reservoir 大小。"""
-    best_nr = ESN_NR_LIST[0]
-    best_mse = np.inf
-
-    for Nr in ESN_NR_LIST:
-        esn = train_one_esn(Nr, train)
-        pred = esn.predict(val.X, val.Y)
-        mse = np.mean((pred[WASHOUT:] - val.Y[WASHOUT:]) ** 2)
-        if mse < best_mse:
-            best_mse = mse
-            best_nr = Nr
-
-    train_val = SplitData(
+def make_train_val_split(train: SplitData, val: SplitData) -> SplitData:
+    """拼接 train 和 val，用于最终重训选中的 reservoir。"""
+    return SplitData(
         name="train_val",
         X=np.vstack([train.X, val.X]),
         Y=np.vstack([train.Y, val.Y]),
         frame_idx=np.concatenate([train.frame_idx, val.frame_idx]),
     )
-    return train_one_esn(best_nr, train_val), best_nr
+
+
+def select_esn(train: SplitData, val: SplitData) -> Tuple[ESN, int, float]:
+    """固定 Nr=50，用验证集 MSE 选择最优 reservoir seed。"""
+    rows = []
+    best_seed = RESERVOIR_SEEDS[0]
+    best_mse = np.inf
+
+    for idx, seed in enumerate(RESERVOIR_SEEDS, start=1):
+        esn = train_one_esn(seed, train)
+        pred = esn.predict(val.X, val.Y)
+        mse = np.mean((pred[WASHOUT:] - val.Y[WASHOUT:]) ** 2)
+        rows.append({
+            "candidate_index": idx,
+            "seed": seed,
+            "Nr": FIXED_NR,
+            "val_mse": mse,
+        })
+
+        if mse < best_mse:
+            best_mse = mse
+            best_seed = seed
+
+        print(
+            f"Candidate {idx:03d}/{len(RESERVOIR_SEEDS)}: "
+            f"seed={seed}, val_mse={mse:.8g}"
+        )
+
+    pd.DataFrame(rows).to_csv(CANDIDATES_CSV, index=False)
+    train_val = make_train_val_split(train, val)
+    return train_one_esn(best_seed, train_val), best_seed, best_mse
 
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> pd.DataFrame:
@@ -242,7 +280,7 @@ def plot_predictions(test: SplitData, pred: np.ndarray) -> None:
 
         plt.xlabel("frame")
         plt.ylabel("torque (N·m)")
-        plt.title(f"ESN required-torque prediction (no F), k={k}")
+        plt.title(f"ESN torque prediction (with F, no τ history, Nr=50), k={k}")
         plt.legend()
         plt.tight_layout()
         plt.savefig(FIGURES_DIR / f"esn_pred_vs_true_k{k}.png", dpi=160)
@@ -260,17 +298,21 @@ def print_metrics(metrics: pd.DataFrame) -> None:
 
 
 def main() -> None:
-    """主流程：读取数据、训练 ESN、预测未来 required torque、保存结果。"""
+    """主流程：读取数据、选择 reservoir seed、测试并保存结果。"""
     np.random.seed(SEED)
     ensure_dirs()
     df = load_data(CSV_PATH)
     splits = prepare_data(df)
-    esn, best_nr = select_esn(splits["train"], splits["val"])
+    esn, best_seed, best_val_mse = select_esn(splits["train"], splits["val"])
     pred = esn.predict(splits["test"].X, splits["test"].Y)
     metrics = compute_metrics(splits["test"].Y, pred)
     plot_predictions(splits["test"], pred)
     print_metrics(metrics)
-    print(f"\nBest ESN Nr: {best_nr}")
+    print(f"\nFixed ESN Nr: {FIXED_NR}")
+    print(f"Reservoir candidates: {len(RESERVOIR_SEEDS)}")
+    print(f"Best reservoir seed: {best_seed}")
+    print(f"Best validation MSE: {best_val_mse:.8g}")
+    print(f"Candidate scores saved to: {CANDIDATES_CSV}")
     print(f"Metrics saved to: {METRICS_CSV}")
     print(f"Figures saved to: {FIGURES_DIR}")
 

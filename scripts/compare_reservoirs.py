@@ -1,9 +1,15 @@
 """Benchmark Echo State Network performance across reservoir sizes and seeds."""
 
+import sys
 import time
+from pathlib import Path
 
 import numpy as np
 import matplotlib.pyplot as plt
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 from ESN import ESN
 
 

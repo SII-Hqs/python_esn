@@ -20,7 +20,7 @@ from typing import Iterable
 import numpy as np
 
 
-DEFAULT_INPUT = Path("/home/maker4090/Code/python_esn/l20a_dynamics_torque.csv")
+DEFAULT_INPUT = Path(__file__).resolve().parent.parent / "data" / "l20a_dynamics_torque.csv"
 DISCRETE_COLUMNS = {"frame_idx", "contact_point_count"}
 
 

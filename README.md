@@ -2,17 +2,32 @@
 
 本项目基于 `l20a_dynamics_torque.csv` 中的 MuJoCo 单指动力学数据，使用 Echo State Network 预测未来接触力变化量。
 
+## 项目结构
+
+```
+python_esn/
+├── ESN.py                  # ESN 核心库
+├── example.py              # ESN 基础 demo
+├── data/                   # 数据文件
+├── experiments/            # 各种 ESN 实验训练脚本
+├── controllers/            # 控制器导出 & MuJoCo 运行时控制器
+├── scripts/                # 数据预处理、对比分析工具
+├── prompts/                # 给 LLM 的代码生成指导
+├── docs/                   # 实验笔记
+└── results/                # 输出（gitignore）
+```
+
 ## 运行方式
 
 ```bash
 conda activate python_esn
-python contact_force_esn.py
+python experiments/contact_torque_esn_target_q_dq_1.py
 ```
 
 输出文件：
 
-- `results/metrics.csv`
-- `results/figures/*.png`
+- `results/*.csv`
+- `results/*_figures/`
 
 ## 输入输出
 

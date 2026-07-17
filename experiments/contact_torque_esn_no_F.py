@@ -1,11 +1,6 @@
-"""使用 Echo State Network 根据运动状态和接触力预测未来 required motor torque。
+"""使用 Echo State Network 仅根据运动状态预测未来 required motor torque。"""
 
-这个版本不把历史 required torque 作为输入特征，输入只包含:
-- qpos joint1~3
-- filtered qvel joint1~3
-- filtered F
-"""
-
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -15,25 +10,28 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 from ESN import ESN
 
 
 SEED = 4
-CSV_PATH = Path("l20a_dynamics_torque_interp_60hz.csv")
-RESULTS_DIR = Path("results")
-FIGURES_DIR = RESULTS_DIR / "esn_torque_with_F_no_tau_history_figures_60hz"
-METRICS_CSV = RESULTS_DIR / "esn_torque_with_F_no_tau_history_metrics_60hz.csv"
+CSV_PATH = _PROJECT_ROOT / "data" / "l20a_dynamics_torque.csv"
+RESULTS_DIR = _PROJECT_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "esn_torque_no_F_figures"
+METRICS_CSV = RESULTS_DIR / "esn_torque_no_F_metrics.csv"
 
 TRAIN_RATIO = 0.55
 VAL_RATIO = 0.15
 
-FS_HZ = 60.0
+FS_HZ = 30.0
 FORCE_CUTOFF_HZ = 5.0
 FILTER_ORDER = 4
 HORIZONS = (1, 3, 5, 10, 15)
 WASHOUT = 50
 
-FORCE_COL = "fsr_force_g"
 TARGET_COLS = [
     "tau_required_with_fsr_index_joint1",
     "tau_required_with_fsr_index_joint2",
@@ -47,7 +45,7 @@ ESN_PARAMS = {
     "spectralRadius": 1.5,
     "regularization": 1e-6,
     "biasScaling": 0.1,
-    "inputDimension": 7,
+    "inputDimension": 15,
 }
 
 
@@ -103,9 +101,8 @@ def split_frames(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
 
 
 def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
-    """滤波 F(克力) 和 qdot(弧度/秒)，target torque(N·m) 保持原始值。"""
+    """滤波 qdot(弧度/秒)，target torque(N·m) 保持原始值。"""
     out = frame.copy()
-    out["F_filtered_g"] = lowpass(out[FORCE_COL].to_numpy())
     for joint in JOINT_IDS:
         col = f"qvel_index_joint{joint}"
         out[f"{col}_filtered"] = lowpass(out[col].to_numpy())
@@ -113,22 +110,27 @@ def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def feature_columns() -> List[str]:
-    """返回 q(弧度)、qdot(弧度/秒)、F(克力) 的 7 个输入列。"""
+    """返回 q(弧度)、qdot(弧度/秒) 的 6 个基础输入列，不包含接触力 F。"""
     q_cols = [f"qpos_index_joint{joint}" for joint in JOINT_IDS]
     qdot_cols = [f"qvel_index_joint{joint}_filtered" for joint in JOINT_IDS]
-    return q_cols + qdot_cols + ["F_filtered_g"]
+    return q_cols + qdot_cols
 
 
 def build_samples(frame: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """构造 7 维输入 u(t) 和未来 required torque 标签，torque 单位为 N·m。"""
+    """构造 15 维输入 u(t) 和未来 required torque 标签，torque 单位为 N·m。"""
     base = frame[feature_columns()].to_numpy()
     tau = frame[TARGET_COLS].to_numpy()
     X_rows = []
     Y_rows = []
     frame_ids = []
 
-    for t in range(0, len(frame) - max(HORIZONS)):
-        X_rows.append(base[t])
+    for t in range(2, len(frame) - max(HORIZONS)):
+        torque_history = np.array([
+            tau[t, 0], tau[t - 1, 0], tau[t - 2, 0],
+            tau[t, 1], tau[t - 1, 1], tau[t - 2, 1],
+            tau[t, 2], tau[t - 1, 2], tau[t - 2, 2],
+        ])
+        X_rows.append(np.concatenate([base[t], torque_history]))
         # Y ordering: for each horizon k, store [tau_joint1, tau_joint2, tau_joint3].
         Y_rows.append(np.concatenate([tau[t + k, :] for k in HORIZONS]))
         frame_ids.append(frame["frame_idx"].iloc[t])
@@ -245,7 +247,7 @@ def plot_predictions(test: SplitData, pred: np.ndarray) -> None:
 
         plt.xlabel("frame")
         plt.ylabel("torque (N·m)")
-        plt.title(f"ESN required-torque prediction (with F, no τ history), k={k}")
+        plt.title(f"ESN required-torque prediction (no F), k={k}")
         plt.legend()
         plt.tight_layout()
         plt.savefig(FIGURES_DIR / f"esn_pred_vs_true_k{k}.png", dpi=160)

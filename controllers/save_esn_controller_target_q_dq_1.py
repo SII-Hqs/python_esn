@@ -1,10 +1,11 @@
-"""Export the selected seed=67 ESN as a reusable controller model.
+"""Export the selected target q/qdot t+1 ESN as a reusable controller model.
 
 The exported .npz contains the trained ESN matrices, the train-set
 standardizer, feature metadata, and timing information needed by
-mujoco_esn_controller.py.
+mujoco_esn_controller_target_q_dq_1.py.
 """
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -13,14 +14,18 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 from ESN import ESN
 
 
 SEED = 4
-BEST_RESERVOIR_SEED = 67
-CSV_PATH = Path("l20a_dynamics_torque_interp_60hz.csv")
-RESULTS_DIR = Path("results")
-MODEL_PATH = RESULTS_DIR / "esn_controller_no_tau_history_seed67_60hz.npz"
+CSV_PATH = _PROJECT_ROOT / "data" / "l20a_dynamics_torque_interp_60hz.csv"
+RESULTS_DIR = _PROJECT_ROOT / "results"
+CANDIDATES_CSV = (
+    RESULTS_DIR / "esn_torque_target_q_dq_1_random_reservoir50_candidates_60hz.csv"
+)
 
 TRAIN_RATIO = 0.55
 VAL_RATIO = 0.15
@@ -28,7 +33,7 @@ VAL_RATIO = 0.15
 FS_HZ = 60.0
 FORCE_CUTOFF_HZ = 5.0
 FILTER_ORDER = 4
-HORIZONS = (1, 3, 5, 10, 15)
+TARGET_STATE_OFFSET = 1
 WASHOUT = 50
 
 FORCE_COL = "fsr_force_g"
@@ -45,13 +50,13 @@ ESN_PARAMS = {
     "spectralRadius": 1.5,
     "regularization": 1e-6,
     "biasScaling": 0.1,
-    "inputDimension": 7,
+    "inputDimension": 13,
 }
 
 
 @dataclass
 class SplitData:
-    """一个时间段内的 ESN 输入和 required torque 标签。"""
+    """ESN inputs and required-torque labels for one time segment."""
 
     name: str
     X: np.ndarray
@@ -61,34 +66,50 @@ class SplitData:
 
 @dataclass
 class Standardizer:
-    """仅使用训练段统计量的 z-score 标准化器。"""
+    """Z-score standardizer fitted only on the training segment."""
 
     mean: np.ndarray
     std: np.ndarray
 
     def transform(self, X: np.ndarray) -> np.ndarray:
-        """对输入特征做标准化。"""
+        """Standardize input features."""
         return (X - self.mean) / self.std
 
 
 def ensure_dirs() -> None:
-    """创建结果目录。"""
+    """Create result directories."""
     RESULTS_DIR.mkdir(exist_ok=True)
 
 
+def load_best_reservoir_seed(path: Path) -> int:
+    """Read the candidate table and return the seed with minimum val_mse."""
+    if not path.exists():
+        raise FileNotFoundError(
+            f"{path} does not exist. Run contact_torque_esn_target_q_dq_1.py first."
+        )
+    candidates = pd.read_csv(path)
+    best = candidates.loc[candidates["val_mse"].idxmin()]
+    return int(best["seed"])
+
+
+def model_path_for_seed(seed: int) -> Path:
+    """Return the exported controller path for the selected seed."""
+    return RESULTS_DIR / f"esn_controller_target_q_dq_1_seed{seed}_60hz.npz"
+
+
 def load_data(path: Path) -> pd.DataFrame:
-    """读取 CSV，并按 frame_idx 排序。"""
+    """Read CSV and sort by frame_idx."""
     return pd.read_csv(path).sort_values("frame_idx").reset_index(drop=True)
 
 
 def lowpass(values: np.ndarray) -> np.ndarray:
-    """5 Hz Butterworth 零相位低通滤波，单位不变。"""
+    """5 Hz Butterworth zero-phase low-pass filter."""
     b, a = signal.butter(FILTER_ORDER, FORCE_CUTOFF_HZ, btype="low", fs=FS_HZ)
     return signal.filtfilt(b, a, values)
 
 
 def split_frames(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
-    """按时间顺序切分 train/val/test，禁止 shuffle。"""
+    """Chronological train/val/test split without shuffling."""
     n = len(df)
     train_end = int(n * TRAIN_RATIO)
     val_end = int(n * (TRAIN_RATIO + VAL_RATIO))
@@ -100,7 +121,7 @@ def split_frames(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
 
 
 def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
-    """滤波 F(克力) 和 qdot(弧度/秒)，target torque(N·m) 保持原始值。"""
+    """Filter F and qdot; keep target torque unchanged."""
     out = frame.copy()
     out["F_filtered_g"] = lowpass(out[FORCE_COL].to_numpy())
     for joint in JOINT_IDS:
@@ -110,31 +131,31 @@ def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
 
 
 def feature_columns() -> List[str]:
-    """返回 q(弧度)、qdot(弧度/秒)、F(克力) 的 7 个输入列。"""
+    """Return q, filtered qdot, and filtered F input columns."""
     q_cols = [f"qpos_index_joint{joint}" for joint in JOINT_IDS]
     qdot_cols = [f"qvel_index_joint{joint}_filtered" for joint in JOINT_IDS]
     return q_cols + qdot_cols + ["F_filtered_g"]
 
 
 def build_samples(frame: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """构造 7 维输入 u(t) 和未来 required torque 标签，torque 单位为 N·m。"""
+    """Build 13-D u(t) and current-frame required torque labels."""
     base = frame[feature_columns()].to_numpy()
+    target_q_dq = frame[feature_columns()[:6]].to_numpy()
     tau = frame[TARGET_COLS].to_numpy()
     X_rows = []
     Y_rows = []
     frame_ids = []
 
-    for t in range(0, len(frame) - max(HORIZONS)):
-        X_rows.append(base[t])
-        # Y ordering: for each horizon k, store [tau_joint1, tau_joint2, tau_joint3].
-        Y_rows.append(np.concatenate([tau[t + k, :] for k in HORIZONS]))
+    for t in range(0, len(frame) - TARGET_STATE_OFFSET):
+        X_rows.append(np.concatenate([base[t], target_q_dq[t + TARGET_STATE_OFFSET]]))
+        Y_rows.append(tau[t, :])
         frame_ids.append(frame["frame_idx"].iloc[t])
 
     return np.asarray(X_rows), np.asarray(Y_rows), np.asarray(frame_ids)
 
 
 def fit_standardizer(X_train: np.ndarray) -> Standardizer:
-    """只用训练集输入统计量拟合标准化器。"""
+    """Fit the input standardizer using only training inputs."""
     mean = X_train.mean(axis=0)
     std = X_train.std(axis=0)
     std[std == 0] = 1.0
@@ -142,7 +163,7 @@ def fit_standardizer(X_train: np.ndarray) -> Standardizer:
 
 
 def prepare_data(df: pd.DataFrame) -> Tuple[Dict[str, SplitData], Standardizer]:
-    """完成切分、滤波、样本构造和输入标准化。"""
+    """Split, filter, build samples, and standardize inputs."""
     processed = {name: preprocess(part) for name, part in split_frames(df).items()}
     built = {name: build_samples(part) for name, part in processed.items()}
     standardizer = fit_standardizer(built["train"][0])
@@ -159,7 +180,7 @@ def prepare_data(df: pd.DataFrame) -> Tuple[Dict[str, SplitData], Standardizer]:
 
 
 def make_train_val_split(train: SplitData, val: SplitData) -> SplitData:
-    """拼接 train 和 val，用于训练最终控制器。"""
+    """Concatenate train and val for final controller training."""
     return SplitData(
         name="train_val",
         X=np.vstack([train.X, val.X]),
@@ -169,7 +190,7 @@ def make_train_val_split(train: SplitData, val: SplitData) -> SplitData:
 
 
 def train_esn(seed: int, train: SplitData) -> ESN:
-    """使用指定 seed 生成固定 50 神经元 reservoir 并训练 readout。"""
+    """Create one fixed-size random reservoir and train its readout."""
     np.random.seed(seed)
     esn = ESN(FIXED_NR, **ESN_PARAMS)
     esn.train(train.X, train.Y, WASHOUT)
@@ -177,13 +198,18 @@ def train_esn(seed: int, train: SplitData) -> ESN:
 
 
 def compute_test_mse(esn: ESN, test: SplitData) -> float:
-    """计算导出前的测试集整体 MSE，作为快速 sanity check。"""
+    """Compute overall test MSE before export as a quick sanity check."""
     pred = esn.predict(test.X, test.Y)
     return float(np.mean((pred[WASHOUT:] - test.Y[WASHOUT:]) ** 2))
 
 
-def save_controller(esn: ESN, standardizer: Standardizer, path: Path) -> None:
-    """保存 ESN 控制器运行所需的全部参数。"""
+def save_controller(
+    esn: ESN,
+    standardizer: Standardizer,
+    path: Path,
+    reservoir_seed: int,
+) -> None:
+    """Save all parameters needed by the runtime ESN controller."""
     np.savez(
         path,
         Win=esn.Win,
@@ -192,10 +218,10 @@ def save_controller(esn: ESN, standardizer: Standardizer, path: Path) -> None:
         Wout=esn.Wout,
         standardizer_mean=standardizer.mean,
         standardizer_std=standardizer.std,
-        reservoir_seed=np.asarray(BEST_RESERVOIR_SEED, dtype=np.int64),
+        reservoir_seed=np.asarray(reservoir_seed, dtype=np.int64),
         Nr=np.asarray(FIXED_NR, dtype=np.int64),
         input_dimension=np.asarray(ESN_PARAMS["inputDimension"], dtype=np.int64),
-        output_dimension=np.asarray(len(HORIZONS) * len(JOINT_IDS), dtype=np.int64),
+        output_dimension=np.asarray(len(JOINT_IDS), dtype=np.int64),
         leak_rate=np.asarray(esn.alpha, dtype=float),
         dt=np.asarray(esn.dt, dtype=float),
         spectral_radius=np.asarray(esn.rho, dtype=float),
@@ -206,7 +232,8 @@ def save_controller(esn: ESN, standardizer: Standardizer, path: Path) -> None:
         fs_hz=np.asarray(FS_HZ, dtype=float),
         force_cutoff_hz=np.asarray(FORCE_CUTOFF_HZ, dtype=float),
         filter_order=np.asarray(FILTER_ORDER, dtype=np.int64),
-        horizons=np.asarray(HORIZONS, dtype=np.int64),
+        target_state_offset=np.asarray(TARGET_STATE_OFFSET, dtype=np.int64),
+        horizons=np.asarray([0], dtype=np.int64),
         joint_ids=np.asarray(JOINT_IDS, dtype=np.int64),
         feature_columns=np.asarray(feature_columns(), dtype=str),
         target_columns=np.asarray(TARGET_COLS, dtype=str),
@@ -215,20 +242,23 @@ def save_controller(esn: ESN, standardizer: Standardizer, path: Path) -> None:
 
 
 def main() -> None:
-    """训练 seed=67 控制器并导出 .npz。"""
+    """Train the selected target q/qdot t+1 controller and export .npz."""
     ensure_dirs()
+    best_seed = load_best_reservoir_seed(CANDIDATES_CSV)
+    model_path = model_path_for_seed(best_seed)
     df = load_data(CSV_PATH)
     splits, standardizer = prepare_data(df)
     train_val = make_train_val_split(splits["train"], splits["val"])
-    esn = train_esn(BEST_RESERVOIR_SEED, train_val)
+    esn = train_esn(best_seed, train_val)
     test_mse = compute_test_mse(esn, splits["test"])
-    save_controller(esn, standardizer, MODEL_PATH)
+    save_controller(esn, standardizer, model_path, best_seed)
 
-    print(f"Saved ESN controller to: {MODEL_PATH}")
-    print(f"Reservoir seed: {BEST_RESERVOIR_SEED}")
+    print(f"Saved ESN controller to: {model_path}")
+    print(f"Reservoir seed: {best_seed}")
     print(f"Nr: {FIXED_NR}")
     print(f"Input dimension: {ESN_PARAMS['inputDimension']}")
-    print(f"Output dimension: {len(HORIZONS) * len(JOINT_IDS)}")
+    print(f"Output dimension: {len(JOINT_IDS)}")
+    print(f"Target state offset: {TARGET_STATE_OFFSET}")
     print(f"Sanity-check test MSE: {test_mse:.8g}")
 
 

@@ -1,5 +1,6 @@
 """使用 Echo State Network 根据运动状态和接触力预测未来 required motor torque。"""
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -9,12 +10,16 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 from ESN import ESN
 
 
 SEED = 4
-CSV_PATH = Path("l20a_dynamics_torque_interp_60hz.csv")
-RESULTS_DIR = Path("results")
+CSV_PATH = _PROJECT_ROOT / "data" / "l20a_dynamics_torque_interp_60hz.csv"
+RESULTS_DIR = _PROJECT_ROOT / "results"
 FIGURES_DIR = RESULTS_DIR / "esn_torque_with_F_figures_60hz"
 METRICS_CSV = RESULTS_DIR / "esn_torque_with_F_metrics_60hz.csv"
 

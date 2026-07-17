@@ -1,3 +1,11 @@
 results/
 
 .sii/
+.codex/
+.agent/
+.vscode/
+__pycache__
+
+data/
+
+controllers/__pycache__

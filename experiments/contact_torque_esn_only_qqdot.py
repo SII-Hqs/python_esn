@@ -1,5 +1,6 @@
-"""使用 Echo State Network 预测 MuJoCo 单指未来接触力 F。"""
+"""使用 Echo State Network 仅根据当前关节角和角速度预测未来 required motor torque。"""
 
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, List, Tuple
@@ -9,13 +10,18 @@ import numpy as np
 import pandas as pd
 from scipy import signal
 
+
+_PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(_PROJECT_ROOT))
+
 from ESN import ESN
 
 
 SEED = 4
-CSV_PATH = Path("l20a_dynamics_torque.csv")
-RESULTS_DIR = Path("results")
-FIGURES_DIR = RESULTS_DIR / "esn_only_figures"
+CSV_PATH = _PROJECT_ROOT / "data" / "l20a_dynamics_torque.csv"
+RESULTS_DIR = _PROJECT_ROOT / "results"
+FIGURES_DIR = RESULTS_DIR / "esn_torque_only_qqdot_figures"
+METRICS_CSV = RESULTS_DIR / "esn_torque_only_qqdot_metrics.csv"
 
 TRAIN_RATIO = 0.55
 VAL_RATIO = 0.15
@@ -23,9 +29,15 @@ VAL_RATIO = 0.15
 FS_HZ = 30.0
 FORCE_CUTOFF_HZ = 5.0
 FILTER_ORDER = 4
-HORIZONS = (1, 3, 5, 10,15)  # 预测未来 k 个时间步的接触力，单位为 frame
-FORCE_COL = "fsr_force_g"
+HORIZONS = (1, 3, 5, 10, 15)
 WASHOUT = 50
+
+TARGET_COLS = [
+    "tau_required_with_fsr_index_joint1",
+    "tau_required_with_fsr_index_joint2",
+    "tau_required_with_fsr_index_joint3",
+]
+JOINT_IDS = (1, 2, 3)
 
 ESN_NR_LIST = (50, 100, 200, 300)
 ESN_PARAMS = {
@@ -33,13 +45,13 @@ ESN_PARAMS = {
     "spectralRadius": 1.5,
     "regularization": 1e-6,
     "biasScaling": 0.1,
-    "inputDimension": 12,
+    "inputDimension": 6,
 }
 
 
 @dataclass
 class SplitData:
-    """一个时间段内的 ESN 输入和接触力标签。"""
+    """一个时间段内的 ESN 输入和 required torque 标签。"""
 
     name: str
     X: np.ndarray
@@ -89,35 +101,33 @@ def split_frames(df: pd.DataFrame) -> Dict[str, pd.DataFrame]:
 
 
 def preprocess(frame: pd.DataFrame) -> pd.DataFrame:
-    """滤波 F(克力) 和 qdot(弧度/秒)，不使用泄漏 torque 列。"""
+    """滤波 qdot(弧度/秒)，target torque(N·m) 保持原始值。"""
     out = frame.copy()
-    out["F_filtered_g"] = lowpass(out[FORCE_COL].to_numpy())
-    for joint in range(1, 4):
+    for joint in JOINT_IDS:
         col = f"qvel_index_joint{joint}"
         out[f"{col}_filtered"] = lowpass(out[col].to_numpy())
     return out
 
 
 def feature_columns() -> List[str]:
-    """返回 q(弧度)、qdot(弧度/秒)、tau_motion(N·m) 的输入列。"""
-    q_cols = [f"qpos_index_joint{joint}" for joint in range(1, 4)]
-    qdot_cols = [f"qvel_index_joint{joint}_filtered" for joint in range(1, 4)]
-    tau_cols = [f"tau_motion_no_contact_index_joint{joint}" for joint in range(1, 4)]
-    return q_cols + qdot_cols + tau_cols
+    """返回 q(弧度)、qdot(弧度/秒) 的 6 个输入列。"""
+    q_cols = [f"qpos_index_joint{joint}" for joint in JOINT_IDS]
+    qdot_cols = [f"qvel_index_joint{joint}_filtered" for joint in JOINT_IDS]
+    return q_cols + qdot_cols
 
 
 def build_samples(frame: pd.DataFrame) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """构造 12 维输入 u(t) 和未来接触力 F(t+k) 标签，F 单位为克力。"""
-    F = frame["F_filtered_g"].to_numpy()
+    """构造 6 维输入 u(t) 和未来 required torque 标签，torque 单位为 N·m。"""
     base = frame[feature_columns()].to_numpy()
+    tau = frame[TARGET_COLS].to_numpy()
     X_rows = []
     Y_rows = []
     frame_ids = []
 
     for t in range(2, len(frame) - max(HORIZONS)):
-        force_history = np.array([F[t], F[t - 1], F[t - 2]])
-        X_rows.append(np.concatenate([base[t], force_history]))
-        Y_rows.append([F[t + k] for k in HORIZONS])
+        X_rows.append(base[t])
+        # Y ordering: for each horizon k, store [tau_joint1, tau_joint2, tau_joint3].
+        Y_rows.append(np.concatenate([tau[t + k, :] for k in HORIZONS]))
         frame_ids.append(frame["frame_idx"].iloc[t])
 
     return np.asarray(X_rows), np.asarray(Y_rows), np.asarray(frame_ids)
@@ -179,37 +189,60 @@ def select_esn(train: SplitData, val: SplitData) -> Tuple[ESN, int]:
 
 
 def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> pd.DataFrame:
-    """分别计算每个预测步长的 RMSE、NRMSE 和 R²。"""
+    """分别计算每个预测步长、每个关节的 RMSE、NRMSE 和 R²。"""
     rows = []
-    force_std = y_true.reshape(-1).std()
 
-    for i, k in enumerate(HORIZONS):
-        err = y_pred[:, i] - y_true[:, i]
-        rmse = np.sqrt(np.mean(err ** 2))
-        ss_res = np.sum(err ** 2)
-        ss_tot = np.sum((y_true[:, i] - y_true[:, i].mean()) ** 2)
-        rows.append({
-            "k": k,
-            "horizon_ms": round(1000.0 * k / FS_HZ, 1),
-            "RMSE_gf": rmse,
-            "NRMSE": rmse / force_std,
-            "R2": 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan,
-        })
+    for k_pos, k in enumerate(HORIZONS):
+        for j_pos, joint in enumerate(JOINT_IDS):
+            col = k_pos * len(JOINT_IDS) + j_pos
+            err = y_pred[:, col] - y_true[:, col]
+            rmse = np.sqrt(np.mean(err ** 2))
+            col_std = y_true[:, col].std()
+            ss_res = np.sum(err ** 2)
+            ss_tot = np.sum((y_true[:, col] - y_true[:, col].mean()) ** 2)
+            rows.append({
+                "k": k,
+                "joint": joint,
+                "horizon_ms": round(1000.0 * k / FS_HZ, 1),
+                "RMSE": rmse,
+                "NRMSE": rmse / col_std if col_std > 0 else np.nan,
+                "R2": 1.0 - ss_res / ss_tot if ss_tot > 0 else np.nan,
+            })
 
     metrics = pd.DataFrame(rows)
-    metrics.to_csv(RESULTS_DIR / "esn_only_metrics.csv", index=False)
+    metrics.to_csv(METRICS_CSV, index=False)
     return metrics
 
 
 def plot_predictions(test: SplitData, pred: np.ndarray) -> None:
-    """保存 test 段真实 F 与 ESN 预测 F 的时序图。"""
-    for i, k in enumerate(HORIZONS):
+    """保存 test 段真实 torque 与 ESN 预测 torque 的时序图。"""
+    joint_colors = ["tab:blue", "tab:orange", "tab:green"]
+
+    for k_pos, k in enumerate(HORIZONS):
         plt.figure(figsize=(10, 4))
-        plt.plot(test.frame_idx, test.Y[:, i], label="true F", linewidth=2)
-        plt.plot(test.frame_idx, pred[:, i], label="ESN predicted F", linewidth=1.5)
+
+        for j_pos, joint in enumerate(JOINT_IDS):
+            col = k_pos * len(JOINT_IDS) + j_pos
+            plt.plot(
+                test.frame_idx,
+                test.Y[:, col],
+                color=joint_colors[j_pos],
+                alpha=0.45,
+                linestyle="--",
+                linewidth=1.5,
+                label=f"true τ joint{joint}",
+            )
+            plt.plot(
+                test.frame_idx,
+                pred[:, col],
+                color=joint_colors[j_pos],
+                linewidth=1.6,
+                label=f"pred τ joint{joint}",
+            )
+
         plt.xlabel("frame")
-        plt.ylabel("force (gf)")
-        plt.title(f"ESN contact force prediction, k={k}")
+        plt.ylabel("torque (N·m)")
+        plt.title(f"ESN required-torque prediction (only q+qdot), k={k}")
         plt.legend()
         plt.tight_layout()
         plt.savefig(FIGURES_DIR / f"esn_pred_vs_true_k{k}.png", dpi=160)
@@ -219,14 +252,15 @@ def plot_predictions(test: SplitData, pred: np.ndarray) -> None:
 def print_metrics(metrics: pd.DataFrame) -> None:
     """打印指标表。"""
     display = metrics.copy()
-    display["RMSE_gf"] = display["RMSE_gf"].map(lambda x: f"{x:.4f}")
+    display["horizon_ms"] = display["horizon_ms"].map(lambda x: f"{x:.1f}")
+    display["RMSE"] = display["RMSE"].map(lambda x: f"{x:.4f}")
     display["NRMSE"] = display["NRMSE"].map(lambda x: f"{x:.4f}")
     display["R2"] = display["R2"].map(lambda x: f"{x:.4f}")
     print(display.to_string(index=False))
 
 
 def main() -> None:
-    """主流程：读取数据、训练 ESN、预测未来 F、保存结果。"""
+    """主流程：读取数据、训练 ESN、预测未来 required torque、保存结果。"""
     np.random.seed(SEED)
     ensure_dirs()
     df = load_data(CSV_PATH)
@@ -237,7 +271,7 @@ def main() -> None:
     plot_predictions(splits["test"], pred)
     print_metrics(metrics)
     print(f"\nBest ESN Nr: {best_nr}")
-    print(f"Metrics saved to: {RESULTS_DIR / 'esn_only_metrics.csv'}")
+    print(f"Metrics saved to: {METRICS_CSV}")
     print(f"Figures saved to: {FIGURES_DIR}")
 
 
