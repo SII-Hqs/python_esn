@@ -23,6 +23,7 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+from scipy import signal
 
 
 _PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -33,21 +34,37 @@ from ESN import ESN
 
 SEED = 42
 TRAIN_FILES_PER_STATE = 18
+VALIDATION_FILES_PER_STATE = 3
+N_RESERVOIR_CANDIDATES = 100
+RESERVOIR_SEEDS = tuple(range(SEED, SEED + N_RESERVOIR_CANDIDATES))
+RESERVOIR_SIZES = (50, 100, 200, 300)
 TARGET_OFFSET = 1
 WASHOUT = 5
+USE_LOWPASS_FILTER = True
+FILTER_SAMPLE_RATE_HZ = 1.0 / 0.018
+FILTER_CUTOFF_HZ = 6.0
+FILTER_ORDER = 2
+FILTER_QPOS = False
+FILTER_QVEL = True
+FILTER_TAU = True
 
 OPEN_DIR = _PROJECT_ROOT / "data" / "open"
 GRASP_DIR = _PROJECT_ROOT / "data" / "grasp"
 RESULTS_DIR = _PROJECT_ROOT / "results" / "open_grasp_onehot_esn"
 FIGURES_DIR = RESULTS_DIR / "figures"
+TEST_TRAJECTORY_FIGURES_DIR = FIGURES_DIR / "test_trajectories"
 TRAIN_METRICS_CSV = RESULTS_DIR / "train_joint_metrics.csv"
 TEST_METRICS_CSV = RESULTS_DIR / "test_joint_metrics.csv"
 TRAIN_STATE_METRICS_CSV = RESULTS_DIR / "train_state_metrics.csv"
 TEST_STATE_METRICS_CSV = RESULTS_DIR / "test_state_metrics.csv"
 TRAIN_PREDICTIONS_CSV = RESULTS_DIR / "train_predictions.csv"
 TEST_PREDICTIONS_CSV = RESULTS_DIR / "test_predictions.csv"
+TRAIN_SEGMENTS_CSV = RESULTS_DIR / "train_trajectory_segments.csv"
+TEST_SEGMENTS_CSV = RESULTS_DIR / "test_trajectory_segments.csv"
 SPLITS_CSV = RESULTS_DIR / "file_splits.csv"
 MODEL_NPZ = RESULTS_DIR / "open_grasp_onehot_esn_model.npz"
+CANDIDATES_CSV = RESULTS_DIR / "reservoir_seed_candidates.csv"
+FILTER_CONFIG_CSV = RESULTS_DIR / "filter_config.csv"
 
 STATE_ONE_HOT = {
     "open": np.array([1.0, 0.0]),
@@ -63,7 +80,6 @@ ESN_PARAMS = {
     "connectivity": 0.1,
     "inputDimension": 44,
 }
-RESERVOIR_SIZE = 200
 
 
 @dataclass
@@ -104,6 +120,7 @@ class Trajectory:
 def ensure_results_dir() -> None:
     RESULTS_DIR.mkdir(parents=True, exist_ok=True)
     FIGURES_DIR.mkdir(parents=True, exist_ok=True)
+    TEST_TRAJECTORY_FIGURES_DIR.mkdir(parents=True, exist_ok=True)
 
 
 def sorted_csvs(directory: Path) -> List[Path]:
@@ -117,12 +134,23 @@ def sorted_csvs(directory: Path) -> List[Path]:
 
 
 def split_files() -> Dict[str, List[Tuple[Path, str, str]]]:
-    """Return deterministic file-level train/test split for each state."""
-    rows: Dict[str, List[Tuple[Path, str, str]]] = {"train": [], "test": []}
+    """Return deterministic file-level splits for seed selection and final test."""
+    rows: Dict[str, List[Tuple[Path, str, str]]] = {
+        "seed_train": [],
+        "validation": [],
+        "train": [],
+        "test": [],
+    }
     for state, directory in (("open", OPEN_DIR), ("grasp", GRASP_DIR)):
         files = sorted_csvs(directory)
         train_files = files[:TRAIN_FILES_PER_STATE]
+        seed_train_files = train_files[:-VALIDATION_FILES_PER_STATE]
+        validation_files = train_files[-VALIDATION_FILES_PER_STATE:]
         test_files = files[TRAIN_FILES_PER_STATE:]
+        rows["seed_train"].extend((path, state, "seed_train") for path in seed_train_files)
+        rows["validation"].extend(
+            (path, state, "validation") for path in validation_files
+        )
         rows["train"].extend((path, state, "train") for path in train_files)
         rows["test"].extend((path, state, "test") for path in test_files)
     return rows
@@ -142,6 +170,21 @@ def column_groups(path: Path) -> Tuple[List[str], List[str], List[str]]:
     return qpos_cols, qvel_cols, tau_cols
 
 
+def lowpass(values: np.ndarray) -> np.ndarray:
+    """Apply per-trajectory zero-phase low-pass filtering."""
+    if not USE_LOWPASS_FILTER or len(values) < 4:
+        return values.copy()
+
+    sos = signal.butter(
+        FILTER_ORDER,
+        FILTER_CUTOFF_HZ,
+        btype="lowpass",
+        fs=FILTER_SAMPLE_RATE_HZ,
+        output="sos",
+    )
+    return signal.sosfiltfilt(sos, values, axis=0)
+
+
 def load_trajectory(
     path: Path,
     state: str,
@@ -155,14 +198,24 @@ def load_trajectory(
     if len(df) <= TARGET_OFFSET:
         raise ValueError(f"{path} is too short for target offset {TARGET_OFFSET}.")
 
-    continuous = df[qpos_cols + qvel_cols].to_numpy(dtype=float)
+    qpos = df[qpos_cols].to_numpy(dtype=float)
+    qvel = df[qvel_cols].to_numpy(dtype=float)
+    tau = df[tau_cols].to_numpy(dtype=float)
+    if FILTER_QPOS:
+        qpos = lowpass(qpos)
+    if FILTER_QVEL:
+        qvel = lowpass(qvel)
+    if FILTER_TAU:
+        tau = lowpass(tau)
+
+    continuous = np.hstack([qpos, qvel])
     state_features = np.repeat(
         STATE_ONE_HOT[state].reshape(1, -1),
         len(df) - TARGET_OFFSET,
         axis=0,
     )
     X = np.hstack([continuous[:-TARGET_OFFSET], state_features])
-    Y = df[tau_cols].to_numpy(dtype=float)[TARGET_OFFSET:]
+    Y = tau[TARGET_OFFSET:]
 
     return Trajectory(
         path=path,
@@ -182,7 +235,9 @@ def load_split_trajectories(
     qvel_cols: List[str],
     tau_cols: List[str],
 ) -> Dict[str, List[Trajectory]]:
-    trajectories: Dict[str, List[Trajectory]] = {"train": [], "test": []}
+    trajectories: Dict[str, List[Trajectory]] = {
+        split: [] for split in files_by_split
+    }
     for split, rows in files_by_split.items():
         for path, state, _ in rows:
             trajectories[split].append(
@@ -197,14 +252,15 @@ def stack(values: Iterable[np.ndarray]) -> np.ndarray:
 
 def standardize_trajectories(
     trajectories: Dict[str, List[Trajectory]],
+    fit_split: str,
 ) -> Tuple[Dict[str, List[Trajectory]], Standardizer, Standardizer]:
-    """Standardize q/qdot and targets using training statistics only."""
-    train_continuous = stack(traj.X[:, :42] for traj in trajectories["train"])
-    train_targets = stack(traj.Y for traj in trajectories["train"])
+    """Standardize q/qdot and targets using one split's statistics only."""
+    train_continuous = stack(traj.X[:, :42] for traj in trajectories[fit_split])
+    train_targets = stack(traj.Y for traj in trajectories[fit_split])
     input_standardizer = Standardizer.fit(train_continuous)
     target_standardizer = Standardizer.fit(train_targets)
 
-    transformed: Dict[str, List[Trajectory]] = {"train": [], "test": []}
+    transformed: Dict[str, List[Trajectory]] = {split: [] for split in trajectories}
     for split, items in trajectories.items():
         for traj in items:
             X = traj.X.copy()
@@ -256,6 +312,12 @@ def fit_readout(esn: ESN, trajectories: List[Trajectory]) -> None:
     esn.Wout = np.linalg.solve(gram + reg, rhs).T
 
 
+def make_esn(seed: int, reservoir_size: int) -> ESN:
+    """Create one deterministic random reservoir."""
+    np.random.seed(seed)
+    return ESN(reservoir_size, **ESN_PARAMS)
+
+
 def predict_trajectories(
     esn: ESN,
     trajectories: List[Trajectory],
@@ -283,6 +345,63 @@ def predict_trajectories(
                 row[f"pred_tau_{joint_idx:02d}"] = pred[i, joint_idx]
             rows.append(row)
     return pd.DataFrame(rows)
+
+
+def prediction_mse(predictions: pd.DataFrame) -> float:
+    """Return raw-unit MSE over all post-washout predicted torque values."""
+    eval_rows = predictions[predictions["after_washout"]]
+    true = eval_rows[value_columns(eval_rows, "true_tau_")].to_numpy()
+    pred = eval_rows[value_columns(eval_rows, "pred_tau_")].to_numpy()
+    return float(np.mean((pred - true) ** 2))
+
+
+def select_reservoir_seed(
+    raw_trajectories: Dict[str, List[Trajectory]],
+) -> Tuple[int, int, pd.DataFrame]:
+    """Choose the reservoir size and seed with the lowest validation MSE."""
+    selection_trajectories, _, selection_target_standardizer = standardize_trajectories(
+        raw_trajectories,
+        fit_split="seed_train",
+    )
+    rows = []
+    best_reservoir_size = RESERVOIR_SIZES[0]
+    best_seed = RESERVOIR_SEEDS[0]
+    best_mse = np.inf
+    total_candidates = len(RESERVOIR_SIZES) * len(RESERVOIR_SEEDS)
+    candidate_idx = 0
+
+    for reservoir_size in RESERVOIR_SIZES:
+        for seed in RESERVOIR_SEEDS:
+            candidate_idx += 1
+            esn = make_esn(seed, reservoir_size)
+            fit_readout(esn, selection_trajectories["seed_train"])
+            val_predictions = predict_trajectories(
+                esn,
+                selection_trajectories["validation"],
+                selection_target_standardizer,
+            )
+            val_mse = prediction_mse(val_predictions)
+            rows.append(
+                {
+                    "candidate_index": candidate_idx,
+                    "seed": seed,
+                    "reservoir_size": reservoir_size,
+                    "validation_mse": val_mse,
+                }
+            )
+
+            if val_mse < best_mse:
+                best_mse = val_mse
+                best_seed = seed
+                best_reservoir_size = reservoir_size
+
+            print(
+                f"Candidate {candidate_idx:03d}/{total_candidates}: "
+                f"Nr={reservoir_size}, seed={seed}, validation_mse={val_mse:.8g}"
+            )
+
+    candidates = pd.DataFrame(rows).sort_values("validation_mse").reset_index(drop=True)
+    return best_reservoir_size, best_seed, candidates
 
 
 def metric_values(y_true: np.ndarray, y_pred: np.ndarray) -> Dict[str, float]:
@@ -345,6 +464,20 @@ def save_file_splits(files_by_split: Dict[str, List[Tuple[Path, str, str]]]) -> 
     pd.DataFrame(rows).to_csv(SPLITS_CSV, index=False)
 
 
+def save_filter_config() -> None:
+    row = {
+        "use_lowpass_filter": USE_LOWPASS_FILTER,
+        "sample_rate_hz": FILTER_SAMPLE_RATE_HZ,
+        "cutoff_hz": FILTER_CUTOFF_HZ,
+        "order": FILTER_ORDER,
+        "filter_qpos": FILTER_QPOS,
+        "filter_qvel": FILTER_QVEL,
+        "filter_tau": FILTER_TAU,
+        "filter_type": "butterworth_sosfiltfilt_zero_phase",
+    }
+    pd.DataFrame([row]).to_csv(FILTER_CONFIG_CSV, index=False)
+
+
 def save_model(
     esn: ESN,
     input_standardizer: Standardizer,
@@ -372,11 +505,44 @@ def save_model(
         tau_cols=np.asarray(tau_cols),
         state_names=np.asarray(["open", "grasp"]),
         state_one_hot=np.asarray([STATE_ONE_HOT["open"], STATE_ONE_HOT["grasp"]]),
+        use_lowpass_filter=USE_LOWPASS_FILTER,
+        filter_sample_rate_hz=FILTER_SAMPLE_RATE_HZ,
+        filter_cutoff_hz=FILTER_CUTOFF_HZ,
+        filter_order=FILTER_ORDER,
+        filter_qpos=FILTER_QPOS,
+        filter_qvel=FILTER_QVEL,
+        filter_tau=FILTER_TAU,
     )
 
 
 def value_columns(predictions: pd.DataFrame, prefix: str) -> List[str]:
     return sorted(col for col in predictions.columns if col.startswith(prefix))
+
+
+def trajectory_segments(predictions: pd.DataFrame) -> pd.DataFrame:
+    """Return concatenated x-axis ranges for each trajectory, preserving order."""
+    eval_rows = predictions[predictions["after_washout"]].copy()
+    rows = []
+    start = 0
+
+    for trajectory_idx, ((state, file_name), group) in enumerate(
+        eval_rows.groupby(["state", "file"], sort=False),
+        start=1,
+    ):
+        samples = len(group)
+        rows.append(
+            {
+                "trajectory_idx": trajectory_idx,
+                "state": state,
+                "file": file_name,
+                "start_x": start,
+                "end_x": start + samples - 1,
+                "samples": samples,
+            }
+        )
+        start += samples
+
+    return pd.DataFrame(rows)
 
 
 def plot_timeseries(
@@ -385,11 +551,8 @@ def plot_timeseries(
     split: str,
 ) -> Path:
     """Plot true vs predicted torque for all joints in one grid."""
-    eval_rows = (
-        predictions[predictions["after_washout"]]
-        .sort_values(["state", "file", "sample_idx"])
-        .reset_index(drop=True)
-    )
+    eval_rows = predictions[predictions["after_washout"]].reset_index(drop=True)
+    segments = trajectory_segments(predictions)
     x = np.arange(len(eval_rows))
     fig, axes = plt.subplots(7, 3, figsize=(17, 20), sharex=True)
     axes_flat = axes.ravel()
@@ -401,12 +564,17 @@ def plot_timeseries(
         pred = eval_rows[f"pred_tau_{joint_idx:02d}"].to_numpy()
         ax.plot(x, true, color="tab:blue", linewidth=0.9, alpha=0.75, label="true")
         ax.plot(x, pred, color="tab:orange", linewidth=0.9, alpha=0.85, label="pred")
+        for boundary in segments["end_x"].iloc[:-1]:
+            ax.axvline(boundary + 0.5, color="0.25", linewidth=0.7, linestyle="--", alpha=0.45)
         ax.set_title(joint_name, fontsize=9)
         ax.grid(True, alpha=0.25)
         if joint_idx == 0:
             ax.legend(loc="upper right", fontsize=8)
 
-    fig.suptitle(f"{split} torque prediction after washout", fontsize=14)
+    fig.suptitle(
+        f"{split} torque prediction after washout; dashed lines mark trajectory boundaries",
+        fontsize=14,
+    )
     fig.supxlabel("concatenated post-washout sample index")
     fig.supylabel("torque (N*m)")
     fig.tight_layout(rect=(0, 0.02, 1, 0.98))
@@ -414,6 +582,70 @@ def plot_timeseries(
     fig.savefig(path, dpi=160)
     plt.close(fig)
     return path
+
+
+def plot_single_trajectory_timeseries(
+    group: pd.DataFrame,
+    tau_cols: List[str],
+    trajectory_idx: int,
+    state: str,
+    file_name: str,
+) -> Path:
+    """Plot all joints for one test trajectory."""
+    group = group[group["after_washout"]].reset_index(drop=True)
+    x = group["sample_idx"].to_numpy()
+    fig, axes = plt.subplots(7, 3, figsize=(17, 20), sharex=True)
+    axes_flat = axes.ravel()
+
+    for joint_idx, tau_col in enumerate(tau_cols):
+        ax = axes_flat[joint_idx]
+        joint_name = tau_col.removeprefix("tau_inverse_")
+        true = group[f"true_tau_{joint_idx:02d}"].to_numpy()
+        pred = group[f"pred_tau_{joint_idx:02d}"].to_numpy()
+        ax.plot(x, true, color="tab:blue", linewidth=1.0, alpha=0.78, label="true")
+        ax.plot(x, pred, color="tab:orange", linewidth=1.0, alpha=0.88, label="pred")
+        ax.set_title(joint_name, fontsize=9)
+        ax.grid(True, alpha=0.25)
+        if joint_idx == 0:
+            ax.legend(loc="upper right", fontsize=8)
+
+    fig.suptitle(
+        f"test trajectory {trajectory_idx}: {state} | {file_name}",
+        fontsize=12,
+    )
+    fig.supxlabel("sample index in this CSV after washout")
+    fig.supylabel("torque (N*m)")
+    fig.tight_layout(rect=(0, 0.02, 1, 0.98))
+    safe_stem = Path(file_name).stem
+    path = TEST_TRAJECTORY_FIGURES_DIR / (
+        f"test_{trajectory_idx:02d}_{state}_{safe_stem}.png"
+    )
+    fig.savefig(path, dpi=160)
+    plt.close(fig)
+    return path
+
+
+def plot_test_trajectories(
+    test_predictions: pd.DataFrame,
+    tau_cols: List[str],
+) -> List[Path]:
+    """Create one all-joint plot for each test CSV."""
+    paths = []
+    eval_rows = test_predictions[test_predictions["after_washout"]]
+    grouped = eval_rows.groupby(["state", "file"], sort=False)
+
+    for trajectory_idx, ((state, file_name), group) in enumerate(grouped, start=1):
+        paths.append(
+            plot_single_trajectory_timeseries(
+                group,
+                tau_cols,
+                trajectory_idx,
+                state,
+                file_name,
+            )
+        )
+
+    return paths
 
 
 def plot_scatter(predictions: pd.DataFrame, split: str) -> Path:
@@ -500,6 +732,7 @@ def make_plots(
         plot_scatter(test_predictions, "test"),
         plot_state_rmse(train_state_metrics, test_state_metrics),
     ]
+    paths.extend(plot_test_trajectories(test_predictions, tau_cols))
     return paths
 
 
@@ -509,12 +742,20 @@ def print_summary(
     test_joint_metrics: pd.DataFrame,
     train_state_metrics: pd.DataFrame,
     test_state_metrics: pd.DataFrame,
+    best_reservoir_size: int,
+    best_seed: int,
+    best_validation_mse: float,
 ) -> None:
     print("Dataset split:")
-    for split, items in trajectories.items():
+    for split in ("seed_train", "validation", "train", "test"):
+        items = trajectories[split]
         counts = pd.Series([traj.state for traj in items]).value_counts().to_dict()
         samples = sum(len(traj.X) for traj in items)
         print(f"  {split}: {len(items)} files, {samples} samples, states={counts}")
+
+    print(f"\nBest reservoir size: {best_reservoir_size}")
+    print(f"Best reservoir seed: {best_seed}")
+    print(f"Best validation MSE: {best_validation_mse:.8g}")
 
     for split, state_metrics in (
         ("train", train_state_metrics),
@@ -537,18 +778,20 @@ def print_summary(
 
 
 def main() -> None:
-    np.random.seed(SEED)
     ensure_results_dir()
     files_by_split = split_files()
     qpos_cols, qvel_cols, tau_cols = column_groups(files_by_split["train"][0][0])
     raw_trajectories = load_split_trajectories(
         files_by_split, qpos_cols, qvel_cols, tau_cols
     )
+    best_reservoir_size, best_seed, candidates = select_reservoir_seed(raw_trajectories)
+    best_validation_mse = float(candidates.iloc[0]["validation_mse"])
     trajectories, input_standardizer, target_standardizer = standardize_trajectories(
-        raw_trajectories
+        raw_trajectories,
+        fit_split="train",
     )
 
-    esn = ESN(RESERVOIR_SIZE, **ESN_PARAMS)
+    esn = make_esn(best_seed, best_reservoir_size)
     fit_readout(esn, trajectories["train"])
 
     train_predictions = predict_trajectories(
@@ -570,6 +813,10 @@ def main() -> None:
     )
 
     save_file_splits(files_by_split)
+    candidates.to_csv(CANDIDATES_CSV, index=False)
+    save_filter_config()
+    trajectory_segments(train_predictions).to_csv(TRAIN_SEGMENTS_CSV, index=False)
+    trajectory_segments(test_predictions).to_csv(TEST_SEGMENTS_CSV, index=False)
     train_predictions.to_csv(TRAIN_PREDICTIONS_CSV, index=False)
     test_predictions.to_csv(TEST_PREDICTIONS_CSV, index=False)
     train_joint_metrics.to_csv(TRAIN_METRICS_CSV, index=False)
@@ -583,14 +830,21 @@ def main() -> None:
         test_joint_metrics,
         train_state_metrics,
         test_state_metrics,
+        best_reservoir_size,
+        best_seed,
+        best_validation_mse,
     )
+    print(f"\nSaved candidate seed scores: {CANDIDATES_CSV}")
     print(f"\nSaved train predictions: {TRAIN_PREDICTIONS_CSV}")
     print(f"Saved test predictions: {TEST_PREDICTIONS_CSV}")
     print(f"Saved train joint metrics: {TRAIN_METRICS_CSV}")
     print(f"Saved test joint metrics: {TEST_METRICS_CSV}")
     print(f"Saved train state metrics: {TRAIN_STATE_METRICS_CSV}")
     print(f"Saved test state metrics: {TEST_STATE_METRICS_CSV}")
+    print(f"Saved train trajectory segments: {TRAIN_SEGMENTS_CSV}")
+    print(f"Saved test trajectory segments: {TEST_SEGMENTS_CSV}")
     print(f"Saved file splits: {SPLITS_CSV}")
+    print(f"Saved filter config: {FILTER_CONFIG_CSV}")
     print(f"Saved model: {MODEL_NPZ}")
     print("Saved figures:")
     for path in figure_paths:
