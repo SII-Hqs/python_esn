@@ -5,7 +5,6 @@ results/
 .agent/
 .vscode/
 __pycache__
+*.py[cod]
 
 data/
-
-controllers/__pycache__

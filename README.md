@@ -1,10 +1,15 @@
-# Python ESN：接触力与关节力矩预测
+# Python ESN：五指开合动作关节力矩预测
 
-本项目使用 Echo State Network（ESN）处理 MuJoCo 单指动力学数据，包含接触力预测、关节力矩预测、开合动作建模、reservoir 对比、数据插值和运行时控制器模型导出。
+本分支仅保留五指机械手相关实验。项目使用 Echo State Network（ESN），根据五指机械手当前时刻的 21 维关节位置和 21 维关节速度，预测下一时刻的 21 维逆动力学关节力矩。
+
+当前包含两种五指建模方式：
+
+- One-hot 联合模型：使用一个 ESN 同时学习 open 和 grasp，并将动作状态作为 one-hot 输入。
+- 分离模型：为 open 和 grasp 分别训练独立 ESN。
 
 ## 环境复现
 
-项目使用 Conda 环境 `python_esn`。仓库根目录的 `environment.yml` 固定了当前代码实际使用的核心 Python 依赖版本：
+项目使用 Conda 环境 `python_esn`，依赖版本记录在 `environment.yml`：
 
 - Python 3.10.0
 - NumPy 2.2.6
@@ -19,176 +24,156 @@ conda env create -f environment.yml
 conda activate python_esn
 ```
 
-如果本机已经存在同名环境，可按环境文件补齐或更新核心依赖：
+已有同名环境时更新核心依赖：
 
 ```bash
 conda env update -n python_esn -f environment.yml
 conda activate python_esn
 ```
 
-验证核心依赖：
+验证环境：
 
 ```bash
 python -c "import numpy, scipy, pandas, matplotlib; print(numpy.__version__, scipy.__version__, pandas.__version__, matplotlib.__version__)"
 ```
 
-说明：当前 `python_esn` 环境中可能还安装了 ROS 2、PyBullet、LinkerHand SDK 等系统或本地包，但本仓库 Python 源码没有直接导入它们，因此没有把这些机器相关依赖写入 `environment.yml`。如果将控制器接入外部 MuJoCo、ROS 2 或真实机械手工程，需要在对应工程中另行安装其运行时依赖。
-
 ## 项目结构
 
 ```text
 python_esn/
-├── environment.yml        # Conda 可复现环境
-├── ESN.py                 # ESN 核心实现
-├── example.py             # 基础 ESN 示例
-├── data/                  # 原始、插值及开合动作数据（默认不纳入 Git）
-├── experiments/           # 接触力、力矩和开合动作实验
-├── controllers/           # 模型导出脚本与 NumPy 运行时控制器
-├── scripts/               # 数据插值和 reservoir 对比工具
-├── docs/                  # 实验记录
-├── prompts/               # 实验设计与代码生成提示
-└── results/               # 指标、图片和导出模型（默认不纳入 Git）
+├── environment.yml                    # Conda 环境定义
+├── ESN.py                             # ESN 核心实现
+├── example.py                         # 通用 ESN 示例
+├── data/
+│   ├── open/                          # 五指张开动作轨迹
+│   └── grasp/                         # 五指抓握动作轨迹
+├── experiments/
+│   ├── open_grasp_onehot_esn.py       # open/grasp one-hot 联合模型
+│   └── open_grasp_separate_esn.py     # open/grasp 独立模型
+├── scripts/
+│   └── compare_reservoirs.py          # 通用 reservoir 参数对比工具
+└── results/                           # 指标、预测、图片和模型输出
 ```
 
-## 数据准备
+`data/` 和 `results/` 默认不提交到 Git。克隆仓库后，需要单独复制五指数据并保持目录结构。
 
-大部分单轨迹实验使用以下文件之一：
+## 数据格式
+
+训练数据分别放置在：
 
 ```text
-data/l20a_dynamics_torque.csv
-data/l20a_dynamics_torque_interp_60hz.csv
+data/open/*.csv
+data/grasp/*.csv
 ```
 
-开合动作实验使用：
+每个 CSV 表示一条完整动作轨迹。脚本使用五指共 21 个关节：
+
+- thumb：5 个关节；
+- index：4 个关节；
+- middle：4 个关节；
+- ring：4 个关节；
+- little：4 个关节。
+
+每个关节需要对应的关节位置、关节速度和逆动力学力矩列。列名遵循以下形式：
 
 ```text
-data/open/*_inverse_torque.csv
-data/grasp/*_inverse_torque.csv
+qpos_<finger>_joint<id>
+qvel_<finger>_joint<id>
+tau_inverse_<finger>_joint<id>
 ```
 
-`data/` 已在 `.gitignore` 中，因此新机器克隆仓库后需要单独复制数据，且应保持上述目录和文件名。实验输出写入 `results/`，该目录同样默认不提交到 Git。
+运行前应保证 open 和 grasp 目录中的 CSV 列结构一致。脚本按文件划分训练、验证和测试数据，避免把同一条轨迹的不同时间片随机分散到多个数据集。
 
-从原始动力学 CSV 生成插值数据：
+## One-hot 联合模型
+
+`experiments/open_grasp_onehot_esn.py` 使用一个 ESN 同时建模 open 和 grasp。
+
+输入维度为 44：
+
+- 当前 21 维关节位置；
+- 当前 21 维关节速度；
+- 2 维动作状态 one-hot：`[is_open, is_grasp]`。
+
+输出为下一时刻的 21 维逆动力学关节力矩。
+
+运行：
 
 ```bash
 conda activate python_esn
-python scripts/interpolate_l20a_dynamics.py --target-hz 60
+python experiments/open_grasp_onehot_esn.py
 ```
 
-也可以指定输入、输出和采样率：
+主要输出目录：
 
-```bash
-python scripts/interpolate_l20a_dynamics.py \
-  data/l20a_dynamics_torque.csv \
-  --target-hz 60 \
-  --output data/l20a_dynamics_torque_interp_60hz.csv
+```text
+results/open_grasp_onehot_esn/
 ```
 
-## 快速开始
+输出包括：
 
-运行基础示例：
+- reservoir 随机种子候选结果；
+- 训练集和测试集逐关节指标；
+- open/grasp 分状态指标；
+- 预测值和轨迹分段信息；
+- 测试轨迹预测图片；
+- 可复用的 `open_grasp_onehot_esn_model.npz` 模型。
+
+## Open/Grasp 分离模型
+
+`experiments/open_grasp_separate_esn.py` 分别为 open 和 grasp 训练独立 ESN。每个模型输入当前 21 维关节位置、21 维关节速度和 2 维动作状态 one-hot，输出下一时刻 21 维逆动力学关节力矩。保留 one-hot 输入是为了让两个独立模型与联合模型使用相同的运行时输入协议。
+
+运行：
 
 ```bash
 conda activate python_esn
+python experiments/open_grasp_separate_esn.py
+```
+
+主要输出目录：
+
+```text
+results/open_grasp_separate_esn/
+```
+
+输出包括：
+
+- 文件级训练、验证和测试划分；
+- reservoir 大小及随机种子候选结果；
+- open 和 grasp 的汇总指标；
+- 各动作状态的预测数据、模型和测试轨迹图片。
+
+## 实验配置
+
+两个实验的主要参数均在对应 Python 文件顶部定义，包括：
+
+- 训练文件数和验证文件数；
+- reservoir 大小和随机种子候选；
+- 预测偏移 `TARGET_OFFSET`；
+- washout 长度；
+- 低通滤波开关、采样率、截止频率和阶数；
+- ESN spectral radius、input scaling、regularization 和 connectivity。
+
+为了复现实验，应同时记录代码版本、输入数据文件、文件划分结果和随机种子候选结果。脚本生成的 `file_splits.csv`、`filter_config.csv` 和候选参数 CSV 应与最终模型一起保存。
+
+## 通用 ESN 示例
+
+运行基础 ESN 示例：
+
+```bash
 python example.py
 ```
 
-运行一个 60 Hz 的目标状态力矩预测实验：
+比较不同 reservoir 大小和随机种子：
 
 ```bash
-python experiments/contact_torque_esn_target_q_dq_1.py
+python scripts/compare_reservoirs.py
 ```
 
-输出通常包括：
+## 注意事项
 
-- `results/*.csv`：候选参数、指标或预测结果；
-- `results/*_figures/`：预测曲线和误差分析图片；
-- `results/*.npz`：可供运行时控制器加载的 ESN 模型。
-
-所有命令建议从仓库根目录执行。实验脚本中的数据路径、采样率、随机种子、训练/验证划分、预测步长及 reservoir 参数目前以文件顶部常量的形式配置。
-
-## 实验脚本
-
-### 接触力预测
-
-- `experiments/contact_force_esn.py`：预测未来接触力并与基线比较。
-
-### 关节力矩预测
-
-- `experiments/contact_torque_esn_no_F.py`：仅使用运动状态预测未来 required torque。
-- `experiments/contact_torque_esn_only_qqdot.py`：仅使用当前关节角和角速度预测 required torque。
-- `experiments/contact_torque_esn_with_F.py`：加入接触力特征的 60 Hz 多步力矩预测。
-- `experiments/contact_torque_esn_with_F_no_tau_history.py`：不使用历史 required torque。
-- `experiments/contact_torque_esn_with_F_no_tau_history_current_torque.py`：预测当前帧 required torque。
-- `experiments/contact_torque_esn_with_F_no_tau_history_random_reservoir_50.py`：固定 50 个 reservoir 神经元并搜索随机 reservoir。
-- `experiments/contact_torque_esn_target_q_dq.py`：加入未来目标 q/qdot 的多步预测。
-- `experiments/contact_torque_esn_target_q_dq_1.py`：使用 `t+1` 目标 q/qdot 预测当前 required torque。
-- `experiments/contact_torque_esn_target_q_dq_7.py`：使用 `t+7` 目标 q/qdot 预测未来多步 required torque。
-
-### 开合动作建模
-
-- `experiments/open_grasp_onehot_esn.py`：使用动作状态 one-hot 输入，联合训练开合动作 ESN。
-- `experiments/open_grasp_separate_esn.py`：分别训练 open 和 grasp 两类 ESN。
-
-### 分析工具
-
-- `scripts/compare_reservoirs.py`：比较不同 reservoir 大小与随机种子。
-- `scripts/interpolate_l20a_dynamics.py`：将动力学 CSV 插值到指定采样率。
-
-## 控制器模型导出
-
-先运行对应实验生成候选结果，再执行导出脚本：
-
-```bash
-python controllers/save_esn_controller_seed67.py
-python controllers/save_esn_controller_current_torque.py
-python controllers/save_esn_controller_target_q_dq_1.py
-python controllers/save_esn_controller_target_q_dq_7.py
-```
-
-导出的 `.npz` 包含 ESN 权重、reservoir 状态参数、训练集标准化参数、特征元数据和采样率。对应运行时实现为：
-
-- `controllers/mujoco_esn_controller.py`
-- `controllers/mujoco_esn_controller_current_torque.py`
-- `controllers/mujoco_esn_controller_target_q_dq.py`
-- `controllers/mujoco_esn_controller_target_q_dq_1.py`
-
-控制器本身只依赖 NumPy。调用频率应与训练数据一致，连续 rollout 中应保留 reservoir 状态；只有在开始新序列时才调用 `reset()`。
-
-## 建模注意事项
-
-- 数据按时间顺序划分训练、验证和测试集，不能随机打乱时序样本。
-- 预测 future target 时应检查特征构造，避免把目标时刻信息泄漏到输入。
-- `tau_contact_fsr_*` 和 `tau_required_with_fsr_*` 是否可作为输入，取决于具体实验定义；预测同类目标时不得直接使用未来值。
-- 不同脚本使用 30 Hz 或 60 Hz 数据，比较预测步长时应同时换算实际时间跨度。
-- 单轨迹结果主要反映同轨迹时间外推能力，不能直接视为跨场景泛化结论。
-
-## 已有基线结果
-
-早期接触力实验使用随机种子 `42`、reservoir 候选 `[50, 100, 200, 300]`，并按 train 0–60%、validation 60–75%、test 75–100% 切分。记录结果如下：
-
-| model | k | horizon_ms | NRMSE | R2 | improvement_vs_persistence_percent |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| ESN | 1 | 33.3 | 0.0202 | 0.9996 | 49.08% |
-| ESN | 5 | 166.7 | 0.2859 | 0.9192 | -72.89% |
-| ESN | 15 | 500.0 | 0.6599 | 0.5567 | -69.22% |
-| Ridge | 1 | 33.3 | 0.0115 | 0.9999 | 71.00% |
-| Ridge | 5 | 166.7 | 0.1285 | 0.9837 | 22.27% |
-| Ridge | 15 | 500.0 | 0.3123 | 0.9007 | 19.90% |
-| Persistence | 1 | 33.3 | 0.0396 | 0.9985 | 0.00% |
-| Persistence | 5 | 166.7 | 0.1654 | 0.9730 | 0.00% |
-| Persistence | 15 | 500.0 | 0.3900 | 0.8452 | 0.00% |
-
-以相对 Persistence 的 NRMSE 提升超过 5% 为显著标准，该次实验中 ESN 仅在 `k=1` 时显著优于 Persistence。该表是已有实验记录，不代表所有当前力矩或开合动作实验的结果。
-
-## 更新环境
-
-新增第三方 Python 依赖后，应同步修改 `environment.yml`，然后验证环境可重新创建：
-
-```bash
-conda env create -f environment.yml -n python_esn_reproduce
-conda run -n python_esn_reproduce python -c "import numpy, scipy, pandas, matplotlib"
-conda env remove -n python_esn_reproduce
-```
-
-不要直接提交 `conda env export` 生成的 `prefix:`，也不要把指向本机绝对路径的 wheel 写入环境文件，否则其他机器无法复现。
+- 所有命令建议从仓库根目录运行。
+- 时序数据不得逐帧随机打乱后再划分训练和测试集。
+- 训练、验证和测试应按轨迹文件隔离，防止相邻时刻信息泄漏。
+- 模型部署时的关节顺序、输入列顺序、滤波方式和采样周期必须与训练时一致。
+- `results/` 不受 Git 管理，需要自行归档重要指标、图片和 `.npz` 模型。
+- 新增第三方依赖时，应同步更新 `environment.yml`。
