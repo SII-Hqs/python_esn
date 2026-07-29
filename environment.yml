@@ -1,0 +1,11 @@
+name: python_esn
+channels:
+  - defaults
+dependencies:
+  - python=3.10.0
+  - pip
+  - pip:
+      - matplotlib==3.10.9
+      - numpy==2.2.6
+      - pandas==2.3.3
+      - scipy==1.15.3
