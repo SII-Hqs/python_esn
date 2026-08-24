@@ -44,12 +44,16 @@ python_esn/
 ├── environment.yml                    # Conda 环境定义
 ├── ESN.py                             # ESN 核心实现
 ├── example.py                         # 通用 ESN 示例
+├── L20/
+│   └── linker_hand_l20_right/         # 五指 MuJoCo/URDF 模型与关节物理边界
 ├── data/
 │   ├── open/                          # 五指张开动作轨迹
 │   └── grasp/                         # 五指抓握动作轨迹
 ├── experiments/
 │   ├── open_grasp_onehot_esn.py       # open/grasp one-hot 联合模型
 │   └── open_grasp_separate_esn.py     # open/grasp 独立模型
+├── deployment/
+│   └── mujoco_esn_controller.py       # MuJoCo ESN 力矩控制器
 ├── scripts/
 │   └── compare_reservoirs.py          # 通用 reservoir 参数对比工具
 └── results/                           # 指标、预测、图片和模型输出
@@ -95,6 +99,16 @@ tau_inverse_<finger>_joint<id>
 - 2 维动作状态 one-hot：`[is_open, is_grasp]`。
 
 输出为下一时刻的 21 维逆动力学关节力矩。
+
+输入采用混合归一化：
+
+- 21 维 `qpos`：从 `L20/linker_hand_l20_right/linker_hand_l20_right.urdf` 读取每个关节的物理上下限，并映射到 `[-1, 1]`；
+- 21 维 `qvel`：使用训练划分的逐关节均值和标准差进行 Z-score 标准化；
+- 2 维动作 one-hot：保持 `0/1`，不做归一化。
+
+位置输入只允许 `1e-3 rad` 的数值容差，超过模型边界时脚本会报错；容差内的数据会裁剪到物理上下限。参数搜索阶段只使用 `seed_train` 的速度统计量，最终模型只使用完整 `train` 划分的速度统计量，因此 validation 和 test 不参与统计。
+
+导出的模型会保存 `qpos_lower`、`qpos_upper`、`qvel_mean`、`qvel_std` 和归一化模式。兼容字段 `continuous_input_mean/std` 仍可用于前 42 维连续输入的仿射变换；部署时应先将 qpos 按保存的上下限裁剪，再执行 `(x - mean) / std`。
 
 运行：
 
@@ -155,6 +169,34 @@ results/open_grasp_separate_esn/
 
 为了复现实验，应同时记录代码版本、输入数据文件、文件划分结果和随机种子候选结果。脚本生成的 `file_splits.csv`、`filter_config.csv` 和候选参数 CSV 应与最终模型一起保存。
 
+## MuJoCo 部署测试
+
+控制器加载导出的 `.npz`，从 MuJoCo 读取 21 维关节位置和速度，并通过
+`qfrc_applied` 施加 ESN 预测的 21 维力矩。XML 自带的位置 actuator 会在运行时
+禁用，避免位置伺服力和 ESN 力矩叠加。默认从对应动作的第一条 CSV 轨迹首行初始化。
+由于原始 XML 没有相邻网格的碰撞排除配置，空手测试默认关闭手部碰撞；加入被抓物体
+并完善自碰撞排除后，可使用 `--enable-contacts` 开启接触。
+
+```bash
+conda env update -n python_esn -f environment.yml
+conda activate python_esn
+
+# 联合 one-hot 模型，打开图形窗口
+python deployment/mujoco_esn_controller.py --action grasp
+python deployment/mujoco_esn_controller.py --action open
+
+# 分离模型
+python deployment/mujoco_esn_controller.py --action grasp --separate
+
+# 无图形窗口运行并保存日志
+python deployment/mujoco_esn_controller.py --action grasp --headless \
+  --duration 8 --log results/mujoco_grasp.csv
+```
+
+默认力矩限幅为 `1 N*m`，可用 `--torque-limit` 调整。也可以通过
+`--initial-csv` 和 `--initial-row` 指定初始关节状态。关节速度超过默认安全阈值
+`30 rad/s` 时程序会立即停止；使用 `--help` 查看全部参数。
+
 ## 通用 ESN 示例
 
 运行基础 ESN 示例：
@@ -168,6 +210,21 @@ python example.py
 ```bash
 python scripts/compare_reservoirs.py
 ```
+
+### 100 ms future-pose reservoir diagnostics
+
+The torque-free diagnostic experiment drives candidate reservoirs with
+`[q(t), q(t+0.1s)]` from the 100 Hz trajectories:
+
+```bash
+python experiments/reservoir_diagnostics_100ms.py
+```
+
+It records input-driven activity, activation saturation, state effective rank,
+input/recurrent energy, and ESPI decay. It does not use torque labels, perturb
+individual joint channels, impose screening thresholds, or select a best
+reservoir. Results are written to `results/reservoir_diagnostics_100ms/`.
+
 
 ## 注意事项
 

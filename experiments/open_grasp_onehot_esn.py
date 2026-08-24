@@ -11,6 +11,7 @@ Target:
 
 import os
 import sys
+import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Dict, Iterable, List, Tuple
@@ -65,6 +66,10 @@ SPLITS_CSV = RESULTS_DIR / "file_splits.csv"
 MODEL_NPZ = RESULTS_DIR / "open_grasp_onehot_esn_model.npz"
 CANDIDATES_CSV = RESULTS_DIR / "reservoir_seed_candidates.csv"
 FILTER_CONFIG_CSV = RESULTS_DIR / "filter_config.csv"
+HAND_MODEL_URDF = (
+    _PROJECT_ROOT / "L20" / "linker_hand_l20_right" / "linker_hand_l20_right.urdf"
+)
+QPOS_BOUND_TOLERANCE = 1e-3
 
 STATE_ONE_HOT = {
     "open": np.array([1.0, 0.0]),
@@ -115,6 +120,50 @@ class Trajectory:
     source_time: np.ndarray
     target_time: np.ndarray
     sample_idx: np.ndarray
+
+
+@dataclass
+class InputNormalizer:
+    """Physical qpos scaling plus train-only qvel Z-score scaling."""
+
+    qpos_lower: np.ndarray
+    qpos_upper: np.ndarray
+    qvel_standardizer: Standardizer
+
+    @property
+    def continuous_mean(self) -> np.ndarray:
+        qpos_center = 0.5 * (self.qpos_lower + self.qpos_upper)
+        return np.concatenate([qpos_center, self.qvel_standardizer.mean])
+
+    @property
+    def continuous_scale(self) -> np.ndarray:
+        qpos_half_range = 0.5 * (self.qpos_upper - self.qpos_lower)
+        return np.concatenate([qpos_half_range, self.qvel_standardizer.std])
+
+    def transform(self, values: np.ndarray) -> np.ndarray:
+        transformed = values.copy()
+        qpos = transformed[:, :21]
+        below = qpos < self.qpos_lower - QPOS_BOUND_TOLERANCE
+        above = qpos > self.qpos_upper + QPOS_BOUND_TOLERANCE
+        if np.any(below) or np.any(above):
+            max_violation = max(
+                float(np.max(self.qpos_lower - qpos, initial=0.0)),
+                float(np.max(qpos - self.qpos_upper, initial=0.0)),
+            )
+            raise ValueError(
+                "qpos exceeds URDF joint limits by up to "
+                f"{max_violation:.6g} rad"
+            )
+
+        qpos = np.clip(qpos, self.qpos_lower, self.qpos_upper)
+        transformed[:, :21] = (
+            2.0 * (qpos - self.qpos_lower) / (self.qpos_upper - self.qpos_lower)
+            - 1.0
+        )
+        transformed[:, 21:42] = self.qvel_standardizer.transform(
+            transformed[:, 21:42]
+        )
+        return transformed
 
 
 def ensure_results_dir() -> None:
@@ -168,6 +217,35 @@ def column_groups(path: Path) -> Tuple[List[str], List[str], List[str]]:
             f"{len(qpos_cols)}/{len(qvel_cols)}/{len(tau_cols)}."
         )
     return qpos_cols, qvel_cols, tau_cols
+
+
+def load_qpos_limits(qpos_cols: List[str]) -> Tuple[np.ndarray, np.ndarray]:
+    """Load qpos lower/upper limits in CSV column order from the hand URDF."""
+    root = ET.parse(HAND_MODEL_URDF).getroot()
+    ranges: Dict[str, Tuple[float, float]] = {}
+    for joint in root.iter("joint"):
+        name = joint.get("name")
+        limit = joint.find("limit")
+        if name is None or limit is None:
+            continue
+        lower_text = limit.get("lower")
+        upper_text = limit.get("upper")
+        if lower_text is None or upper_text is None:
+            continue
+        ranges[name] = (float(lower_text), float(upper_text))
+
+    missing = [col for col in qpos_cols if col.removeprefix("qpos_") not in ranges]
+    if missing:
+        raise ValueError(
+            f"Missing URDF joint limits for qpos columns: {', '.join(missing)}"
+        )
+
+    ordered = [ranges[col.removeprefix("qpos_")] for col in qpos_cols]
+    lower = np.asarray([limits[0] for limits in ordered], dtype=float)
+    upper = np.asarray([limits[1] for limits in ordered], dtype=float)
+    if np.any(upper <= lower):
+        raise ValueError("MuJoCo qpos upper limits must exceed lower limits")
+    return lower, upper
 
 
 def lowpass(values: np.ndarray) -> np.ndarray:
@@ -250,21 +328,26 @@ def stack(values: Iterable[np.ndarray]) -> np.ndarray:
     return np.vstack(list(values))
 
 
-def standardize_trajectories(
+def normalize_trajectories(
     trajectories: Dict[str, List[Trajectory]],
     fit_split: str,
-) -> Tuple[Dict[str, List[Trajectory]], Standardizer, Standardizer]:
-    """Standardize q/qdot and targets using one split's statistics only."""
-    train_continuous = stack(traj.X[:, :42] for traj in trajectories[fit_split])
+    qpos_lower: np.ndarray,
+    qpos_upper: np.ndarray,
+) -> Tuple[Dict[str, List[Trajectory]], InputNormalizer, Standardizer]:
+    """Physically scale qpos and Z-score qvel/targets using one fit split."""
+    train_qvel = stack(traj.X[:, 21:42] for traj in trajectories[fit_split])
     train_targets = stack(traj.Y for traj in trajectories[fit_split])
-    input_standardizer = Standardizer.fit(train_continuous)
+    input_normalizer = InputNormalizer(
+        qpos_lower=qpos_lower,
+        qpos_upper=qpos_upper,
+        qvel_standardizer=Standardizer.fit(train_qvel),
+    )
     target_standardizer = Standardizer.fit(train_targets)
 
     transformed: Dict[str, List[Trajectory]] = {split: [] for split in trajectories}
     for split, items in trajectories.items():
         for traj in items:
-            X = traj.X.copy()
-            X[:, :42] = input_standardizer.transform(X[:, :42])
+            X = input_normalizer.transform(traj.X)
             Y = target_standardizer.transform(traj.Y)
             transformed[split].append(
                 Trajectory(
@@ -278,7 +361,7 @@ def standardize_trajectories(
                     sample_idx=traj.sample_idx,
                 )
             )
-    return transformed, input_standardizer, target_standardizer
+    return transformed, input_normalizer, target_standardizer
 
 
 def reservoir_states(esn: ESN, inputs: np.ndarray) -> np.ndarray:
@@ -357,11 +440,15 @@ def prediction_mse(predictions: pd.DataFrame) -> float:
 
 def select_reservoir_seed(
     raw_trajectories: Dict[str, List[Trajectory]],
+    qpos_lower: np.ndarray,
+    qpos_upper: np.ndarray,
 ) -> Tuple[int, int, pd.DataFrame]:
     """Choose the reservoir size and seed with the lowest validation MSE."""
-    selection_trajectories, _, selection_target_standardizer = standardize_trajectories(
+    selection_trajectories, _, selection_target_standardizer = normalize_trajectories(
         raw_trajectories,
         fit_split="seed_train",
+        qpos_lower=qpos_lower,
+        qpos_upper=qpos_upper,
     )
     rows = []
     best_reservoir_size = RESERVOIR_SIZES[0]
@@ -480,7 +567,7 @@ def save_filter_config() -> None:
 
 def save_model(
     esn: ESN,
-    input_standardizer: Standardizer,
+    input_normalizer: InputNormalizer,
     target_standardizer: Standardizer,
     qpos_cols: List[str],
     qvel_cols: List[str],
@@ -496,8 +583,15 @@ def save_model(
         reservoir_size=esn.Nr,
         dt=esn.dt,
         input_dim=esn.inputDim,
-        continuous_input_mean=input_standardizer.mean,
-        continuous_input_std=input_standardizer.std,
+        input_normalization=np.asarray("qpos_physical_qvel_zscore"),
+        continuous_input_mean=input_normalizer.continuous_mean,
+        continuous_input_std=input_normalizer.continuous_scale,
+        qpos_lower=input_normalizer.qpos_lower,
+        qpos_upper=input_normalizer.qpos_upper,
+        qvel_mean=input_normalizer.qvel_standardizer.mean,
+        qvel_std=input_normalizer.qvel_standardizer.std,
+        qpos_bound_tolerance=np.asarray(QPOS_BOUND_TOLERANCE),
+        hand_model_urdf=np.asarray(str(HAND_MODEL_URDF.relative_to(_PROJECT_ROOT))),
         target_mean=target_standardizer.mean,
         target_std=target_standardizer.std,
         qpos_cols=np.asarray(qpos_cols),
@@ -781,14 +875,21 @@ def main() -> None:
     ensure_results_dir()
     files_by_split = split_files()
     qpos_cols, qvel_cols, tau_cols = column_groups(files_by_split["train"][0][0])
+    qpos_lower, qpos_upper = load_qpos_limits(qpos_cols)
     raw_trajectories = load_split_trajectories(
         files_by_split, qpos_cols, qvel_cols, tau_cols
     )
-    best_reservoir_size, best_seed, candidates = select_reservoir_seed(raw_trajectories)
+    best_reservoir_size, best_seed, candidates = select_reservoir_seed(
+        raw_trajectories,
+        qpos_lower,
+        qpos_upper,
+    )
     best_validation_mse = float(candidates.iloc[0]["validation_mse"])
-    trajectories, input_standardizer, target_standardizer = standardize_trajectories(
+    trajectories, input_normalizer, target_standardizer = normalize_trajectories(
         raw_trajectories,
         fit_split="train",
+        qpos_lower=qpos_lower,
+        qpos_upper=qpos_upper,
     )
 
     esn = make_esn(best_seed, best_reservoir_size)
@@ -823,7 +924,7 @@ def main() -> None:
     test_joint_metrics.to_csv(TEST_METRICS_CSV, index=False)
     train_state_metrics.to_csv(TRAIN_STATE_METRICS_CSV, index=False)
     test_state_metrics.to_csv(TEST_STATE_METRICS_CSV, index=False)
-    save_model(esn, input_standardizer, target_standardizer, qpos_cols, qvel_cols, tau_cols)
+    save_model(esn, input_normalizer, target_standardizer, qpos_cols, qvel_cols, tau_cols)
     print_summary(
         trajectories,
         train_joint_metrics,
