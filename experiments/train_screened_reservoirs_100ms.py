@@ -34,7 +34,7 @@ from matplotlib.lines import Line2D
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(PROJECT_ROOT))
 
-from experiments.reservoir_screening_100ms import make_esn
+from experiments.reservoir_screening_100ms import make_esn, validated_sample_time
 
 
 DEFAULT_DATA_DIR = Path(
@@ -94,6 +94,7 @@ class Trajectory:
     source_time: np.ndarray
     future_time: np.ndarray
     sample_index: np.ndarray
+    source_timestamp_reconstructed: bool = False
 
 
 def stack(values: Iterable[np.ndarray]) -> np.ndarray:
@@ -133,14 +134,9 @@ def load_trajectory(path: Path, layout: ColumnLayout) -> Trajectory:
     frame = pd.read_csv(path, usecols=columns)
     if frame[columns].isna().any().any():
         raise ValueError(f"{path} contains missing values")
-    time = frame["sim_time"].to_numpy(dtype=float)
-    if len(time) <= FUTURE_OFFSET_FRAMES or np.any(np.diff(time) <= 0.0):
-        raise ValueError(f"{path} must contain a sufficiently long increasing timeline")
-    period = float(np.median(np.diff(time)))
-    if not np.isclose(period, SAMPLE_PERIOD_SECONDS, rtol=0.0, atol=1e-8):
-        raise ValueError(
-            f"{path} has median dt={period:.12g}s; expected {SAMPLE_PERIOD_SECONDS}s"
-        )
+    time, timestamp_reconstructed = validated_sample_time(
+        frame["sim_time"].to_numpy(dtype=float), path
+    )
     horizon = time[FUTURE_OFFSET_FRAMES:] - time[:-FUTURE_OFFSET_FRAMES]
     if not np.allclose(horizon, FUTURE_HORIZON_SECONDS, rtol=0.0, atol=1e-7):
         raise ValueError(f"{path} does not align t+0.1s at a 10-frame offset")
@@ -157,6 +153,7 @@ def load_trajectory(path: Path, layout: ColumnLayout) -> Trajectory:
         source_time=time[:-FUTURE_OFFSET_FRAMES],
         future_time=time[FUTURE_OFFSET_FRAMES:],
         sample_index=np.arange(count),
+        source_timestamp_reconstructed=timestamp_reconstructed,
     )
 
 
@@ -207,6 +204,7 @@ def standardize_splits(
                     source_time=item.source_time,
                     future_time=item.future_time,
                     sample_index=item.sample_index,
+                    source_timestamp_reconstructed=item.source_timestamp_reconstructed,
                 )
             transformed[name].append(cache[item.path])
     return transformed, input_scaler, target_scaler
@@ -904,6 +902,9 @@ def save_file_splits(
                     "duration_seconds": float(
                         trajectory.source_time[-1] - trajectory.source_time[0]
                     ),
+                    "source_timestamp_reconstructed": (
+                        trajectory.source_timestamp_reconstructed
+                    ),
                 }
             )
     pd.DataFrame(rows).to_csv(path, index=False)
@@ -1164,6 +1165,16 @@ def main() -> None:
         "file_counts": {
             name: len(files_by_split[name])
             for name in ("seed_train", "validation", "development", "test_locked")
+        },
+        "timestamp_reconstruction": {
+            "file_count": int(
+                sum(
+                    item.source_timestamp_reconstructed
+                    for item in raw["development"] + raw["test_locked"]
+                )
+            ),
+            "method": "100 Hz frame index for an appended hold tail with constant sim_time",
+            "source_csv_files_modified": False,
         },
         "sample_rate_hz": SAMPLE_RATE_HZ,
         "future_horizon_seconds": FUTURE_HORIZON_SECONDS,

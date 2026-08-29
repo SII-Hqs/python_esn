@@ -80,8 +80,18 @@ class ScreenedReservoirTrainingTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             path = self.write_frame(make_frame(irregular_time=True), directory)
             layout = selected_columns(path)
-            with self.assertRaisesRegex(ValueError, "does not align"):
+            with self.assertRaisesRegex(ValueError, "regular 100 Hz timeline"):
                 load_trajectory(path, layout)
+
+    def test_reconstructs_constant_timestamp_for_appended_hold(self) -> None:
+        frame = make_frame()
+        frame.loc[199:, "sim_time"] = frame.loc[198, "sim_time"]
+        with tempfile.TemporaryDirectory() as directory:
+            path = self.write_frame(frame, directory)
+            layout = selected_columns(path)
+            trajectory = load_trajectory(path, layout)
+        self.assertTrue(trajectory.source_timestamp_reconstructed)
+        np.testing.assert_allclose(np.diff(trajectory.source_time), 0.01)
 
     def test_candidate_union_is_pass_pareto_or_review(self) -> None:
         frame = pd.DataFrame(
